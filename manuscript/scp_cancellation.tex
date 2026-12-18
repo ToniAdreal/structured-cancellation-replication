@@ -1,0 +1,370 @@
+\documentclass[preprint,12pt]{elsarticle}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{url}
+\usepackage{float}
+\emergencystretch=3em
+\def\UrlBreaks{\do\/\do\-\do\_}
+\graphicspath{{../figures/}}
+\journal{Science of Computer Programming}
+
+\begin{document}
+
+\begin{frontmatter}
+
+\title{Cancellation completeness and close-time decomposition of structured concurrency in Java: a preregistered synthetic-scenario experiment}
+
+\author[1]{Jiaxi Zhao\corref{cor}}
+\cortext[cor]{Corresponding author.}
+\affiliation[1]{organization={Independent Researcher},
+  city={Ningbo},
+  country={China}}
+\ead{toniadreal11@gmail.com}
+
+\begin{abstract}
+Structured concurrency promises that when one subtask fails, its siblings are cancelled and the enclosing scope closes only after cleanup completes. This paper tests that promise against an explicit cancellation baseline in a preregistered synthetic-scenario experiment on Java virtual threads. Five scenarios (pilot replica, wide fan-out, interrupt-ignoring tasks, slow cleanup, nested scopes) are crossed with three mechanisms (StructuredTaskScope, Future.cancel with awaited cleanup, and a collect-only control), two JDKs (21 and 25), and 100 repetitions per cell, giving 3000 formal runs. Cancellation completeness is measured as termination of all siblings within a 2000~ms window, and close time is decomposed into cancel latency and cleanup time from per-task probes. Both cancelling mechanisms terminated all siblings in 100/100 repetitions in every interruptible scenario on both JDKs, while the collect-only control terminated none. Close time decomposed cleanly: in the slow-cleanup scenario the cleanup segment contributed over 99.8\% of total close time with cancel latency below 0.51~ms. When subtasks ignored interruption, the mechanism difference vanished (median cancel latency about 1499.9~ms for both, ratio 1.0000). JDK 21 and JDK 25 differed by at most 0.121~ms on every time metric, below the preregistered 10~ms interpretation gate. One semantic difference surfaced under carrier saturation: Future.cancel discarded two not-yet-started tasks without running their cleanup, while scope cancellation ran every subtask body to cleanup. All conclusions are bounded to the synthetic scenarios studied.
+\end{abstract}
+
+\begin{keyword}
+structured concurrency \sep cancellation \sep virtual threads \sep Java \sep empirical study \sep StructuredTaskScope
+\end{keyword}
+
+\begin{highlights}
+\item Structured and explicit cancellation both terminated all siblings in 100/100 runs
+\item Close time splits cleanly: slow cleanup contributes over 99.8\% of the total
+\item Interrupt-ignoring tasks erase the mechanism difference (ratio 1.0000)
+\item JDK 21 and 25 differ by at most 0.121 ms; no interpretable difference
+\item Future.cancel can discard an unstarted task; scope cancellation cannot
+\end{highlights}
+
+\end{frontmatter}
+
+\section{Introduction}
+
+When a unit of concurrent work fails, what happens to the work still running beside it? In the classic Java model built on \texttt{Future} and executors \citep{goetz2006,lea1999}, nothing happens automatically: the failing task's exception surfaces to whoever collects it, and sibling tasks keep running unless the programmer explicitly cancels them and waits for their cleanup. Structured concurrency changes the default. A scope owns its subtasks; when one subtask fails, the scope cancels the rest, waits for them to finish, and only then returns \citep{jep453,jep505}. Java has been previewing this model in \texttt{StructuredTaskScope} since JDK~21 \citep{jep453}, with the API reshaped through successive previews \citep{jep462,jep480,jep499,jep505}, on top of virtual threads \citep{jep444}.
+
+The design intent is clear, but intent is not measurement. Three questions decide whether structured cancellation delivers what its shape suggests. First, completeness: does a scope actually terminate every sibling after a failure, in ordinary fan-out, in slow cleanup, and across nested scopes, and how does an explicit cancel-and-wait baseline compare? Second, time structure: the delay between a failure and a closed scope mixes two different things, the time to deliver cancellation and the time siblings spend cleaning up; which segment dominates, and does the decomposition stay clean when cleanup is slow? Third, limits: when a subtask ignores interruption, cancellation of any flavour must wait for the task's natural end, so do the mechanisms converge, and are there semantic corners where they still differ?
+
+This paper answers those questions with a preregistered experiment. The design, scenario parameters, metrics, and decision thresholds were frozen in an experiment contract before any formal run; one amendment, made after smoke testing and before the formal matrix, fixed a nested-propagation harness bug without changing metrics or thresholds. The matrix crosses five synthetic scenarios with three cancellation mechanisms, two JDKs, and 100 repetitions per cell (3000 formal runs, zero watchdog timeouts). Every number in this paper comes from a frozen per-run record and a single analysis script; medians carry bootstrap 95\% confidence intervals (seed 20261219, 10000 resamples).
+
+The findings are deliberately bounded. In every interruptible scenario, both structured cancellation and explicit cancellation with awaited cleanup terminated all siblings in 100/100 repetitions on both JDKs, while a collect-only control terminated none. Close time decomposed into a sub-millisecond-to-millisecond cancel segment and a cleanup segment that, in the slow-cleanup scenario, contributed over 99.8\% of the total. Interrupt-ignoring subtasks erased the mechanism difference almost exactly (median cancel latency about 1499.9~ms for both mechanisms, ratio 1.0000), and the two JDKs were indistinguishable under the preregistered interpretation gate (largest median difference 0.121~ms). One genuine semantic difference did appear: under carrier-thread saturation, \texttt{Future.cancel} twice discarded a task that had not started yet, so its cleanup never ran, whereas scope cancellation, delivered as interruption, ran every subtask body through cleanup in 100/100 repetitions.
+
+The paper makes no claim that structured cancellation is faster, and no claim about real applications. Its contribution is a measured, threshold-checked account of cancellation completeness and close-time structure in controlled synthetic scenarios, including the negative and boundary results: where the mechanisms are equivalent, where the observation window defines the answer, and where a two-wave carrier-saturation artefact sets the absolute latency scale. Section~2 situates the work. Section~3 defines the experiment. Section~4 reports results against the frozen gates. Section~5 discusses mechanism interpretation, Section~6 lists threats to validity, and Section~7 concludes.
+
+\section{Background and related work}
+
+\subsection{Structured concurrency and its lineage}
+
+Structured programming argued that control flow should nest cleanly, with every construct having one entry and one exit \citep{dahl1972,dijkstra1968}. Communicating sequential processes carried the same discipline into concurrency \citep{hoare1978,hoare1985}, and process calculi formalized hierarchical composition of concurrent behaviour \citep{koomen1991,uselton1993}. Structured development of parallel programs applied the nesting idea to program construction \citep{paprzycki1999}. Structured concurrency is the modern form of this lineage: subtasks are forked inside a scope, and the scope cannot exit until every subtask has completed, so task lifetimes nest like blocks \citep{jep505}. The term was proposed by Martin S{\'u}strik and popularized by Nathaniel J. Smith, as recorded in the JEP itself \citep{jep505}.
+
+Java's route to the model runs through Project Loom. Virtual threads reached preview in JEP~425 \citep{jep425} and became final in JEP~444 \citep{jep444}; structured concurrency previewed alongside them in JEP~453 \citep{jep453} and iterated through JEP~462 \citep{jep462}, JEP~480 \citep{jep480}, and JEP~499 \citep{jep499} to the fifth preview, JEP~505 \citep{jep505}, which replaced the shutdown-policy subclasses with \texttt{StructuredTaskScope.open} and \texttt{Joiner} policies. Two companion pieces matter for interpretation: JEP~491 removed pinning when virtual threads synchronize \citep{jep491}, and scoped values finalized in JEP~506 \citep{jep506} provide the context-propagation counterpart to task nesting. Practitioner treatments document the preview APIs in depth \citep{veen2024a,veen2024c,veen2024d}. Other ecosystems reached similar designs independently: Kotlin coroutines built structured concurrency into their core semantics \citep{elizarov2021}, Swift's concurrency model includes structured task groups \citep{kautsch2022}, and recent formal work studies reduction for structured concurrent programs \citep{gangamreddypalli2026}. Hierarchical lightweight-thread designs predate the current wave \citep{wheeler2011}. What this literature does not provide is a controlled measurement of cancellation completeness and close-time structure for the Java preview APIs against an explicit baseline; that is the gap this experiment fills.
+
+\subsection{Cancellation semantics}
+
+Java's cancellation model is cooperative and interrupt-based. \texttt{Future.cancel(true)} requests interruption; a task that never checks its interrupt status and never blocks in an interruptible method simply runs to completion \citep{goetz2006}. The synchronizer framework underlying \texttt{java.util.concurrent} is documented by its designer \citep{lea2005}, and the earlier design-principles treatment already singled out cancellation as a first-class concern \citep{lea1999}. Asynchronous exceptions in Haskell show how carefully cancellation delivery must be masked and sequenced to be safe \citep{marlow2001}, and concurrent exception handling has a long formal and practical literature \citep{issarny2001,romanovskij1997}. Exception-handling code in the wild is bug-prone \citep{nguyen2019}, and resource-management idioms such as try-with-resources exist precisely because cleanup on failure paths is easy to get wrong \citep{zhang2026,devries2010}. Structured concurrency's claim in this landscape is narrow and testable: by tying sibling lifetimes to the scope, it makes cancellation delivery and cleanup waiting the default rather than a manual protocol. Our experiment measures exactly that default against the manual protocol done carefully (explicit cancel plus awaited termination), and against doing nothing (collect-only).
+
+\subsection{Virtual threads and scheduling substrate}
+
+The experiment runs on virtual threads, so scheduling behaviour is part of the measurement environment. Virtual threads are scheduled by the JDK onto a pool of carrier (platform) threads using work-stealing ideas with a long theoretical lineage \citep{blumofe1999,arora2001,chase2005}, in the tradition of the Java fork/join framework \citep{lea2000}. Lightweight user-level threads have been studied for decades \citep{oikawa1994}; the modern argument for them rests partly on the observation that thread-per-task programming models fail when threads are expensive \citep{lee2006,boehm2005}. The Java memory model governs the visibility of the probe writes our harness relies on \citep{manson2005}, and standard references cover the synchronizer and executor machinery underneath \citep{herlihy2020,felber2002}. Type-system work on atomicity, ownership, and parameterized types addresses adjacent safety questions for concurrent Java \citep{flanagan2003,boyapati2002,bank1997}. Runtime observability for virtual threads is itself an active topic \citep{ding2026,veen2024b}. One substrate property becomes experimentally visible in Section~4.3: with four carrier threads, five busy-looping virtual threads execute in two waves, which sets the absolute scale of the interrupt-ignoring scenario's latency.
+
+\subsection{Empirical studies of concurrency defects}
+
+Empirical studies of real concurrency bugs consistently find that failures of coordination, including missing or mishandled cancellation and cleanup, are a recurring defect class \citep{lu2008,fonseca2011}. Performance bugs in concurrent programs are similarly prevalent and hard to localize \citep{jin2012}. Domain studies report the same pattern in interrupt-driven embedded software \citep{li2023} and in Node.js \citep{wang2017}, while static analyses target concurrency bugs and memory leaks in Java directly \citep{luo2010,sui2012}. These studies motivate measuring cancellation behaviour precisely, but they observe defects in the wild rather than mechanism behaviour under controlled failure injection. Our synthetic scenarios complement them: they cannot say how often cancellation fails in production, but they can say, with frozen thresholds, whether two mechanisms terminate siblings completely and how the resulting delay decomposes.
+
+\section{Experimental design}
+
+Figure~\ref{fig:framework} summarizes the experimental system. Three layers are kept strictly separate: scenarios define the subtask topology and failure injection, mechanisms define how cancellation is delivered, and probes record the instants from which every metric is derived. All three mechanisms execute identical subtask code under identical probes; the only difference between cells is the cancellation mechanism. A fourth layer, the data pipeline, turns per-run records into the frozen summary from which every number in this paper is read.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{fig01.pdf}
+\caption{Experimental system. Scenario, mechanism, and probe layers are shared across all 30 cells; only the cancellation mechanism differs. Structure schematic; no measured data. Layout follows the experiment contract and \texttt{src/Harness.java}.}
+\label{fig:framework}
+\end{figure}
+
+\subsection{Research questions and preregistered gates}
+
+Figure~\ref{fig:logic} maps each research question to its scenarios, metrics, and frozen decision gate. The gates were fixed before the formal runs; a missed gate is reported as a missed gate, with actual counts and failure modes, never retuned.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{fig02.pdf}
+\caption{Research logic: each research question maps to scenarios and metrics, then to a preregistered gate frozen before the formal runs, then to a supported or not-supported conclusion. Source: \texttt{EXPERIMENT\_CONTRACT.md} research questions and decision thresholds.}
+\label{fig:logic}
+\end{figure}
+
+\begin{itemize}
+\item \textbf{RQ1 (completeness).} In ordinary synthetic scenarios, do structured cancellation (A) and explicit cancellation with awaited cleanup (B) terminate all siblings after a failure, and how large is the gap to a collect-only control (C)?
+\item \textbf{RQ2 (time decomposition).} Close time decomposes into cancel latency (failure to all siblings entering cleanup) and cleanup time (cleanup entry to scope close). What are the relative magnitudes, and which segment dominates under slow cleanup?
+\item \textbf{RQ3 (uncancellable tasks).} When subtasks ignore interruption, do A and B converge to the same latency, set by the tasks' natural remaining duration?
+\item \textbf{RQ4 (JDK contrast).} Do JDK~21 and JDK~25 differ interpretably in completeness or time decomposition?
+\end{itemize}
+
+\begin{table}[htbp]
+\caption{Preregistered decision gates, frozen before the formal runs. Source: \texttt{EXPERIMENT\_CONTRACT.md}.}
+\label{tab:gates}
+\centering
+\small
+\begin{tabular}{p{0.08\textwidth}p{0.47\textwidth}p{0.37\textwidth}}
+\toprule
+Gate & Condition & Conclusion if met \\
+\midrule
+H1 & S0, S1, S3, S4: A and B complete $\geq 99/100$; C $\leq 1/100$ & Both mechanisms complete; control does not \\
+H2 & S3: cleanup median $\geq 250$~ms and cancel median $\leq 50$~ms; S1 cleanup $\leq 50$~ms & Cleanup segment dominates slow-cleanup close \\
+H3 & S2: A and B cancel medians $\geq 1000$~ms; ratio in $[0.8, 1.25]$ & Mechanism difference vanishes under non-cooperation \\
+H4 & JDK difference explained only if CI excludes 0 and $|\text{diff}| > 10$~ms & Otherwise: no interpretable JDK difference \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:gates} lists the gates. H1 is judged per JDK. H4 never licenses a ``faster'' claim; at most it licenses a magnitude statement inside the synthetic matrix.
+
+\subsection{Mechanisms}
+
+\textbf{A, structured cancellation.} \texttt{StructuredTaskScope} on virtual threads. JDK~21 uses \texttt{StructuredTaskScope.ShutdownOnFailure}; JDK~25 uses \texttt{StructuredTaskScope.open(Joiner.awaitAllSuccessfulOrThrow())}. Both are compiled and run with \texttt{--enable-preview}. On failure the scope interrupts siblings and \texttt{close()} returns only after every subtask has terminated.
+
+\textbf{B, explicit cancellation with awaited cleanup.} A virtual-thread-per-task executor runs all subtasks. A \texttt{CompletionService} poll detects the first exceptional completion; the harness then calls \texttt{cancel(true)} on every \texttt{Future} and \texttt{awaitTermination} to wait out cleanup. The detection delay is recorded separately as \texttt{detect\_latency\_ms} and is not subtracted from cancel latency, which is measured from the failure instant; Section~4.5 quantifies its size.
+
+\textbf{C, collect-only control.} The same executor and submission path as B, but on failure nothing is cancelled; results are merely collected. Metrics are recorded over a 2000~ms observation window, after which the harness force-cancels for cleanup between repetitions; harness cleanup is excluded from every metric.
+
+\subsection{Scenarios}
+
+Table~\ref{tab:scenarios} defines the five scenarios. Common parameters: virtual threads throughout; one failer subtask throws \texttt{RuntimeException} 50~ms after start (jitter $\pm 10$~ms from a per-repetition seed derived from 20261219, workload jitter $\pm 5\%$); the failer records $t_{fail}$ with \texttt{System.nanoTime} before throwing. Interruptible siblings loop on \texttt{sleep(10~ms)} for a natural duration of 4000~ms, enter cleanup on interruption, and terminate after a fixed cleanup duration.
+
+\begin{table}[htbp]
+\caption{Scenario definitions. Source: \texttt{EXPERIMENT\_CONTRACT.md} scenario parameters.}
+\label{tab:scenarios}
+\centering
+\small
+\resizebox{\textwidth}{!}{\begin{tabular}{llll}
+\toprule
+Scenario & Siblings & Sibling behaviour & Cleanup \\
+\midrule
+S0 pilot replica & 3 & Interruptible work, 4000~ms natural & 5~ms \\
+S1 wide fan-out & 15 & Interruptible work, staggered starts 0--30~ms & 5~ms \\
+S2 ignore interrupt & 5 & Busy loop 1500~ms, never checks interrupt status & 5~ms \\
+S3 slow cleanup & 5 & Interruptible work; cleanup blocks uninterruptibly & 300~ms \\
+S4 nested scopes & 8 leaves & 3 branches $\times$ 3 leaves; failer in branch 2 & 5~ms \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+S0 replicates the single scenario of an earlier pilot (whose raw data could not be located; pilot numbers are background only and are not used as evidence here). S4 nests the mechanism: under A both levels are scopes; under B both levels are executors, and cancellation must propagate level by level (the outer cancel interrupts branch threads, whose interrupt handling cancels inner futures and awaits termination). The sibling set in S4 is the 8 leaves other than the failer.
+
+\subsection{Metrics}
+
+Each sibling carries three probes: \texttt{cleanup\_entry} and \texttt{terminated\_at} instants, and \texttt{interrupt\_observed} (whether cleanup was entered through interruption). From these, per run:
+
+\begin{align}
+\text{cancel latency} &= \max(\text{cleanup\_entry}) - t_{fail},\\
+\text{cleanup time} &= t_{close} - \max(\text{cleanup\_entry}),\\
+\text{total close} &= t_{close} - t_{fail},
+\end{align}
+
+where $t_{close}$ is the mechanism's own close return: scope \texttt{close()} return for A, \texttt{awaitTermination} return for B, and the observation-window end ($t_{fail} + 2000$~ms) for C. If a sibling never enters cleanup inside the window, cancel latency is recorded as missing and counted as censored.
+
+Completeness uses two indicators over the window $t_{fail} + 2000$~ms. \textit{term\_in\_window} counts siblings with a termination instant inside the window; a repetition is complete when all siblings terminate. \textit{cancel\_effective} additionally requires that each sibling entered cleanup through interruption, separating termination caused by cancellation from termination by natural completion. Leaked siblings are those still unterminated at $t_{close} + 500$~ms.
+
+\subsection{Execution and analysis protocol}
+
+The matrix is $5 \times 3 \times 2 \times 100 = 3000$ formal runs. Each cell ran as one JVM process executing 5 discarded warm-up repetitions followed by 100 formal repetitions with fresh subtask threads per repetition. Runs executed sequentially under a systemd transient service limited to CPUs 0--3 and 6~GiB memory with networking disabled, on Temurin 21.0.13.1\-+2 and 25.0.5.1\-+2 (recorded in \texttt{data/versions.txt}). A per-repetition watchdog of 15000~ms recorded zero timeouts. The frozen per-run record is \texttt{data/raw\_runs.csv} (3000 rows); \texttt{scripts/analyze.py} computes \texttt{data/summary.json} (medians, interquartile ranges, bootstrap 95\% CIs, seed 20261219, 10000 resamples). Every figure in this paper is rendered by script from those two files, with assertions checking the plotted values against the frozen summary. One contract amendment (2026-12-19, after smoke tests, before formal runs) fixed a nested-propagation harness bug in which branch tasks swallowed the injected failure; metrics, parameters, and thresholds were unchanged, and smoke data are excluded.
+
+\section{Results}
+
+\subsection{RQ1: cancellation completeness}
+
+Figure~\ref{fig:completeness} and Table~\ref{tab:completeness} give the completeness picture. In S0, S1, S3, and S4, mechanisms A and B completed 100/100 repetitions on both JDKs: every sibling terminated inside the window, every time. Mechanism C completed 0/100 in the same scenarios. Gate H1 is met on both JDKs, and the pilot's 100/100 versus 0/100 pattern replicates at S0 and extends to wide fan-out, slow cleanup, and nesting.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{fig03.pdf}
+\caption{Completeness overview: repetitions in which all siblings terminated within the 2000~ms window, by scenario, mechanism, and JDK. Dashed line: H1 gate at 99. Source: \texttt{data/summary.json} field \texttt{complete\_reps\_term\_in\_window}.}
+\label{fig:completeness}
+\end{figure}
+
+\input{table_completeness.tex}
+
+Figure~\ref{fig:heatmap} shows the per-repetition structure behind the totals. Completeness failures are not scattered: outside S2, every A and B repetition is uniformly complete and every C repetition uniformly incomplete. The single exception in the whole matrix is S2 B on JDK~25, repetitions 31 and 61 at 4/5, analysed in Section~4.3.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{fig04.pdf}
+\caption{Per-repetition completeness: fraction of siblings terminated in window for each of the 30 cells across 100 repetitions. Source: \texttt{data/raw\_runs.csv} fields \texttt{term\_in\_window\_n}, \texttt{term\_in\_window\_d}, \texttt{rep}.}
+\label{fig:heatmap}
+\end{figure}
+
+Nesting does not degrade completeness. Figure~\ref{fig:nested} isolates S4: A's automatic propagation and B's level-by-level explicit propagation both completed 100/100 repetitions with all 8 leaves terminated and zero leaks on both JDKs. B showed no cross-level propagation failure; the contract's nested-propagation sub-gate is met by both mechanisms. The cost of nesting appears in time, not completeness (Section~4.2).
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{fig11.pdf}
+\caption{Nested-scope propagation in S4: complete repetitions under both indicators, with leaked-sibling totals annotated. Source: \texttt{data/summary.json} S4 cells and \texttt{data/raw\_runs.csv} field \texttt{leaked}.}
+\label{fig:nested}
+\end{figure}
+
+Figure~\ref{fig:leaked} reports leakage at $t_{close} + 500$~ms. A and B leak nothing in any interruptible scenario. C leaks every sibling in S0 (300 over 100 repetitions), S1 (1500), S3 (500), and S4 (800), because nothing cancels them and their natural duration (4000~ms) exceeds the window plus the leak-check offset. The lone nonzero A/B value, 2 in S2 B JDK~25, is a probe-level artefact of the cancel-before-start semantics analysed in Section~4.3: the underlying \texttt{FutureTask} reached the cancelled state, so no thread leaked, but the task body never ran and its termination probe never fired.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{fig12.pdf}
+\caption{Leaked siblings at $t_{close} + 500$~ms, totalled over 100 repetitions per cell. Source: \texttt{data/summary.json} fields \texttt{leaked\_total} and \texttt{leaked\_reps}.}
+\label{fig:leaked}
+\end{figure}
+
+\subsection{RQ2: close-time decomposition}
+
+Figure~\ref{fig:stacked} decomposes median total close time into its cancel and cleanup segments, and Table~\ref{tab:times} gives the numbers with confidence intervals. The decomposition is clean in both directions. In S3, cleanup medians are 300.67--300.68~ms for A and B on both JDKs (gate: $\geq 250$~ms) while cancel medians are 0.31--0.50~ms (gate: $\leq 50$~ms); the cleanup segment is 99.81--99.89\% of total close time. In S1, cleanup medians are 5.38--5.41~ms (gate: $\leq 50$~ms) and cancel medians 0.25--0.39~ms. Gate H2 is met on both JDKs: under slow cleanup, total close time is a cleanup measurement, not a cancellation measurement, and the two segments are separately readable from the probes. C has no numeric bar outside S2: its siblings never enter cleanup inside the window, so cancel latency is censored 100/100 by design, and its total close is the window length by definition.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{fig06.pdf}
+\caption{Close-time decomposition: median cancel latency (dark) stacked with median cleanup time (light), each with bootstrap 95\% CI whiskers. C outside S2 is censored by the observation window and shown without a numeric bar; the hatched S2 C bar uses the window-end definition of $t_{close}$ (see text). Source: \texttt{data/summary.json} fields \texttt{cancel\_latency\_ms} and \texttt{cleanup\_time\_ms} (median, \texttt{ci95\_lo}, \texttt{ci95\_hi}, \texttt{censored}).}
+\label{fig:stacked}
+\end{figure}
+
+\input{table_times.tex}
+
+Figure~\ref{fig:timeline} makes the decomposition concrete for one S3 repetition: all five siblings enter cleanup within 0.28~ms (A) of the failure, then spend about 301~ms in the constructed slow cleanup before the scope closes. The cancel segment is real but negligible at this scale; the inset shows the first 2~ms.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{fig15.pdf}
+\caption{Single-run timeline for S3, JDK~21, repetition 50, mechanisms A and B: $t_{fail}$, latest \texttt{cleanup\_entry}, and $t_{close}$ from the frozen aggregate fields, with a 2~ms inset for the cancel segment. Source: \texttt{data/raw\_runs.csv} fields \texttt{cancel\_latency\_ms}, \texttt{cleanup\_time\_ms}, \texttt{total\_close\_ms} for the selected repetitions.}
+\label{fig:timeline}
+\end{figure}
+
+Figure~\ref{fig:violins} shows the cancel-latency distributions. Interruptible scenarios sit at millisecond scale with thin tails; S2 sits three orders of magnitude higher, at the busy-loop length. Nesting is visible in S4: cancel medians of 5.872~ms (A, both JDKs) and 6.108/6.165~ms (B) are 12--20 times the single-level medians, consistent with two serial propagation levels (inner scopes cancel leaves, then the outer level cancels branches), while S4 cleanup medians (5.36--5.47~ms) match the single-level scenarios. Tails are scheduling jitter: the largest value in the matrix, S4 B JDK~21 cancel latency 78.65~ms (total close 94.41~ms), sits far outside its interquartile range [5.96, 6.53] and does not move the median; S4 A JDK~21 maxima are 28.01/33.28~ms.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{fig07.pdf}
+\caption{Cancel-latency distributions per scenario for mechanisms A and B on both JDKs (violin with per-repetition points, log scale). Source: \texttt{data/raw\_runs.csv} field \texttt{cancel\_latency\_ms} (non-missing rows).}
+\label{fig:violins}
+\end{figure}
+
+Figure~\ref{fig:cleanupbox} contrasts cleanup distributions between S1 and S3 against the H2 reference lines, and Figure~\ref{fig:totalclose} places every cell's total close time on one scale. The scenario ordering is stable: S0/S1 close in about 5.7--6.0~ms, S4 in about 11.3--11.6~ms, S3 in about 301~ms, S2 in about 1500~ms, and C (by definition) at the 2000~ms window outside S2.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{fig08.pdf}
+\caption{Cleanup-time distributions for S1 versus S3 (A and B, both JDKs) with H2 reference lines at 50 and 250~ms. Source: \texttt{data/raw\_runs.csv} field \texttt{cleanup\_time\_ms}; quartiles match \texttt{data/summary.json}.}
+\label{fig:cleanupbox}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{fig09.pdf}
+\caption{Total close time per cell (median and bootstrap 95\% CI, log scale) with 50 and 250~ms reference lines. Source: \texttt{data/summary.json} field \texttt{total\_close\_ms}.}
+\label{fig:totalclose}
+\end{figure}
+
+\subsection{RQ3: uncancellable tasks}
+
+S2 separates two notions that S0--S4 otherwise conflate. Figure~\ref{fig:effective} contrasts \textit{term\_in\_window} with \textit{cancel\_effective}: in S2, A completes 100/100 under the first indicator and 0/100 under the second, on both JDKs. The siblings terminate inside the window because their 1500~ms busy loop ends naturally before the 2000~ms window closes, not because cancellation reached them. Any completeness claim that reports only window termination would misread S2 as a cancellation success; the two indicators must be reported together.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{fig05.pdf}
+\caption{Window termination versus cancel effectiveness: complete repetitions under \textit{term\_in\_window} (solid) and \textit{cancel\_effective} (hatched). In S2 the first is achieved by natural completion and the second is zero. Source: \texttt{data/summary.json} fields \texttt{complete\_reps\_term\_in\_window} and \texttt{complete\_reps\_cancel\_effective}.}
+\label{fig:effective}
+\end{figure}
+
+Figure~\ref{fig:s2hist} shows the S2 cancel-latency distributions. Medians are 1499.94--1499.99~ms for A and B on both JDKs; the A/B median ratio is 1.0000, inside the preregistered [0.8, 1.25] band, and both medians exceed the 1000~ms gate. Gate H3 is met: when subtasks ignore interruption, the mechanism difference disappears and latency is set by the non-cooperative work itself. The absolute value needs one qualification, developed in Section~6: with four carrier threads, five busy-looping virtual threads run in two waves, and the measured latency is the second wave's loop length (about 1500~ms) rather than the first wave's remainder (about 1450~ms). The equivalence conclusion does not depend on this; the absolute number is a function of carrier count and loop length and does not extrapolate.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{fig10.pdf}
+\caption{S2 cancel-latency distributions for A and B on both JDKs, with medians and the 1500~ms busy-loop length. Source: \texttt{data/raw\_runs.csv} field \texttt{cancel\_latency\_ms} for \texttt{scenario=S2}.}
+\label{fig:s2hist}
+\end{figure}
+
+The matrix's one anomaly lives in this scenario. In S2 B on JDK~25, repetitions 31 and 61 record \textit{term\_in\_window} 4/5 and one leaked sibling each. Row-level inspection shows total close times of only 6.5 and 8.7~ms with latest cleanup offsets of 6.1 and 8.3~ms: the failer was itself delayed by carrier saturation and recorded $t_{fail}$ only as the first busy-loop wave ended; B then cancelled while the fifth busy task's \texttt{FutureTask} had not yet been started by a carrier thread. \texttt{Future.cancel} on a not-yet-started task succeeds without ever running the task body, so its cleanup probes never fired. A shows no such case (100/100): scope cancellation is delivered as interruption to the subtask thread, which, once scheduled, still executes its body and reaches cleanup. This is a real semantic difference between the two cancellation routes under saturation: explicit cancellation can discard unstarted work silently, structured cancellation cannot. The JDK~21 cell shows 0/100 such repetitions; with $n = 2$ events this is a race-frequency difference, and no JDK semantic difference is claimed.
+
+For completeness, S2's C cell illustrates the definition boundary: its cleanup median of about 500~ms is the window end minus the natural cleanup-entry instant, a definition quantity, not a mechanism cleanup duration comparable to A/B's 0.2~ms. The hatched bar in Figure~\ref{fig:stacked} marks this.
+
+\subsection{RQ4: JDK contrast}
+
+Figure~\ref{fig:forest} plots JDK~25 minus JDK~21 median differences with bootstrap confidence intervals for the difference (computed from the frozen per-run records with the same seed and resample count as the main analysis). Every difference sits inside the $\pm 10$~ms gate band by two orders of magnitude: the largest absolute median difference across all metrics and cells is 0.121~ms. Completeness is identical across JDKs in every cell except the S2 B race frequency noted above. Under gate H4, the answer to RQ4 is that no interpretable difference exists in this matrix: the move from JEP~453's \texttt{ShutdownOnFailure} to JEP~505's \texttt{open} plus \texttt{Joiner} changed API shape without measurably changing cancellation completeness or time decomposition. No ``faster'' conclusion is drawn.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{fig13.pdf}
+\caption{JDK contrast: JDK~25 minus JDK~21 median differences with bootstrap 95\% CIs for the difference (seed 20261219, 10000 resamples), against the H4 $\pm 10$~ms interpretation band; inset zooms to $\pm 0.35$~ms. Source: \texttt{data/raw\_runs.csv} fields \texttt{cancel\_latency\_ms}, \texttt{cleanup\_time\_ms}, \texttt{total\_close\_ms}.}
+\label{fig:forest}
+\end{figure}
+
+\subsection{Where A and B do differ: the cancel segment}
+
+One descriptive difference survives across the interruptible scenarios. B's cancel-latency median exceeds A's by 0.11--0.29~ms (S0: +0.19/+0.12; S1: +0.11/+0.13; S3: +0.12/+0.18; S4: +0.24/+0.29~ms for JDK~21/25), with non-overlapping confidence intervals, and the difference collapses to +0.004~ms in S2. Figure~\ref{fig:detect} shows why this is a composition effect rather than a speed result: B's path includes failure detection through the \texttt{CompletionService} (median detection latency 0.13--0.25~ms across cells) followed by per-\texttt{Future} cancellation, while A's failure handling completes inside the scope. The detection segment and the A--B gap are the same size, and both vanish when the bottleneck is a 1500~ms busy loop. We report this as a decomposition of where B's cancel segment is spent, not as a performance ranking; at the scale of total close time (5.7~ms and up) the difference is immaterial, and the contract forbids a speed claim.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{fig14.pdf}
+\caption{Failure-detection latency for the explicit mechanisms B and C across scenarios. Detection latency is included in cancel latency, which is measured from $t_{fail}$. Source: \texttt{data/raw\_runs.csv} field \texttt{detect\_latency\_ms}.}
+\label{fig:detect}
+\end{figure}
+
+\section{Discussion}
+
+The results support a precise, bounded version of the structured-concurrency promise. When subtasks cooperate with interruption, a scope that cancels on failure and waits for cleanup terminates every sibling, in flat fan-out, under slow cleanup, and across two nesting levels, and it does so identically on the two preview generations of the API. The important qualifier is that a carefully written explicit protocol achieves the same completeness in these scenarios. What structured concurrency buys, on this evidence, is not a completeness outcome that explicit code cannot reach; it is that the outcome no longer depends on the programmer remembering to build the protocol. The collect-only control shows the counterfactual: collect the failure and move on, and every sibling outlives the scope, leaking past the close point in 100/100 repetitions.
+
+The time decomposition carries a practical warning. In the slow-cleanup scenario, over 99.8\% of the delay between failure and scope close is cleanup, and the cancel segment is three orders of magnitude smaller. Any operational reading of ``cancellation is slow'' from close-time measurements alone would misattribute cleanup cost to the cancellation mechanism. The probe separation used here (failure instant, latest cleanup entry, close return) is cheap to adopt in production instrumentation, and the S3 result argues for adopting it before tuning anything: if close latency matters, the lever is cleanup duration and its interruptibility, not the choice between scope and explicit cancellation, whose cancel segments differ by at most 0.29~ms in these scenarios.
+
+The interrupt-ignoring scenario marks the boundary of both mechanisms. Neither scope cancellation nor \texttt{Future.cancel(true)} can preempt non-cooperative work; both wait for the task's natural end, and the measured equivalence (ratio 1.0000) is as exact as synthetic measurements get. Two consequences follow. First, completeness metrics must distinguish window termination from cancel effectiveness, or non-cooperative workloads will be misread as cancellation successes whenever their natural duration fits inside the observation window. Second, the one semantic difference the experiment did find cuts in structured concurrency's favour in a specific corner: under carrier saturation, explicit cancellation can discard a not-yet-started task without running its cleanup, silently skipping whatever resource release that cleanup was supposed to perform, while interruption-based scope cancellation guarantees the body runs to its cleanup path. The frequency was 2/100 in one cell, so this is a corner-case guarantee difference, not a throughput effect, but for code whose cleanup releases scarce resources the guarantee is the point.
+
+The JDK contrast is a clean null. The fifth-preview API reshaping (JEP~505) did not measurably change cancellation completeness or time structure relative to the first preview (JEP~453) in this matrix. For adopters tracking the preview, that stability is itself useful evidence: code written against either generation's cancellation semantics behaves the same in these scenarios, within 0.121~ms.
+
+\section{Threats to validity}
+
+Figure~\ref{fig:validity} summarizes the data-integrity side: every cell contributed 100 valid repetitions, watchdog timeouts are zero throughout, and censoring is confined to the C mechanism's cancel latency outside S2, where it is the designed consequence of the observation window rather than missing data.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{fig16.pdf}
+\caption{Validity and censoring overview per cell: cancel-latency censored repetitions, watchdog timeouts, and valid repetitions. Source: \texttt{data/summary.json} fields \texttt{cancel\_latency\_ms.censored}, \texttt{timeouts}, \texttt{valid\_reps}.}
+\label{fig:validity}
+\end{figure}
+
+\textbf{Synthetic-scenario extrapolation.} Conclusions cover cancellation completeness and time decomposition in these synthetic scenarios only. Subtasks are sleep loops, busy loops, and fixed-duration cleanups; blocking I/O, lock contention, and uninterruptible native calls are not represented, and no claim about real applications is made.
+
+\textbf{Carrier saturation in S2.} The run service limited the process to four CPUs, so the virtual-thread carrier pool had parallelism four. Five busy-looping siblings plus the failer therefore executed in two waves: the failer's wakeup was delayed until the first wave ended, and the measured cancel latency is the second wave's loop length (about 1500~ms) rather than the first wave's remainder (about 1450~ms). The H3 equivalence conclusion is unaffected, but the absolute 1500~ms value is a function of carrier count and loop length. A carrier-count sensitivity run (4/8/16 carriers) would separate this factor; it is the natural follow-up and is not needed to sustain the equivalence claim.
+
+\textbf{Observation-window definition.} Completeness is defined against a 2000~ms window. C's incompleteness is a window statement: its siblings terminate naturally at 4000~ms, after the window and after the leak check. A longer window would change C's counts; it would not change A/B conclusions, whose terminations land within milliseconds of the failure in interruptible scenarios.
+
+\textbf{Constructed cleanup durations.} The 300~ms (S3) and 5~ms (S0/S1/S4) cleanups are experimental constructions. The supported claim is that the cleanup segment can dominate total close time and is separable from the cancel segment, not an estimate of real cleanup distributions.
+
+\textbf{Parallel interference.} The heavy-work lock expected by the run protocol was found removed at data-collection time; service logs show no other job unit started during the run window (01:20--02:56) on the isolated CPUs, but light parallel file activity from other work existed. Residual interference at millisecond scale cannot be fully excluded; it is bounded by reporting medians and interquartile ranges (robust to the observed tails) and by the fact that completeness indicators are counts, insensitive to millisecond jitter.
+
+\textbf{Preview APIs and single-machine scope.} Both JDKs' \texttt{Structured\-Task\-Scope} are preview APIs whose semantics may change; conclusions bind to Temurin 21.0.13.1\-+2 and 25.0.5.1\-+2 as measured. All data come from one machine and one full-matrix run; per-repetition independence rests on fresh subtask threads and seeded jitter, and machine-level systematic error (for example clock granularity) was not cross-checked on a second machine.
+
+\section{Conclusion}
+
+In a preregistered matrix of 3000 synthetic runs, structured cancellation and explicit cancellation with awaited cleanup both terminated every sibling in 100/100 repetitions across fan-out, slow-cleanup, and nested scenarios on JDK~21 and JDK~25, while a collect-only control terminated none. Close time decomposed cleanly into a sub-millisecond-to-millisecond cancel segment and a cleanup segment that contributed over 99.8\% of the total under slow cleanup. Interrupt-ignoring subtasks erased the mechanism difference (ratio 1.0000) and exposed why window termination and cancel effectiveness must be reported separately. The two JDK generations were indistinguishable under a 10~ms interpretation gate (largest difference 0.121~ms). The single semantic divergence, explicit cancellation discarding an unstarted task without cleanup under carrier saturation, identifies a concrete guarantee that scope-based, interruption-delivered cancellation provides and \texttt{Future.cancel} does not. Within its synthetic bounds, the experiment supports the structured-concurrency default: completeness no longer depends on a hand-built protocol, and when close time hurts, the evidence points at cleanup, not at the cancellation mechanism.
+
+\section*{CRediT authorship contribution statement}
+\textbf{Jiaxi Zhao:} Conceptualization, Methodology, Software, Investigation, Formal analysis, Data curation, Visualization, Validation, Writing -- original draft, Writing -- review and editing.
+
+\section*{Declaration of competing interest}
+The author declares that he has no known competing financial interests or personal relationships that could have appeared to influence the work reported in this paper.
+
+\section*{Funding}
+This research did not receive any specific grant from funding agencies in the public, commercial, or not-for-profit sectors.
+
+\section*{Data availability}
+The frozen per-run records, analysis scripts, figure scripts, and experiment code are available in the replication repository at \url{https://github.com/ToniAdreal/structured-cancellation-replication}. The frozen dataset \texttt{data/raw\_runs.csv} has MD5 \texttt{4ec6369d\-69674fb0\-6bf78486\-ae4f1e39}; all reported numbers are reproduced by \texttt{scripts/analyze.py} and \texttt{figures/make\_figures.py} from that file and \texttt{data/summary.json}.
+
+\section*{Declaration of generative AI and AI-assisted technologies in the manuscript preparation process}
+AI-assisted tools were used for language editing and figure design. All numbers come from frozen experimental records.
+
+\bibliographystyle{elsarticle-num}
+\bibliography{references}
+
+\appendix
+\section{Per-cell numeric summary}
+
+\input{table_appendix.tex}
+
+Table~\ref{tab:appendix} lists every cell's valid repetitions, leaked-sibling total, and median time metrics with bootstrap confidence intervals, for direct checking against \texttt{data/summary.json}.
+
+\end{document}

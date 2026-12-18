@@ -1,0 +1,3 @@
+scenario,mechanism,jdk_major,jdk_version,rep,seed,n_siblings,term_in_window_n,term_in_window_d,cancel_effective_n,leaked,cancel_latency_ms,cleanup_time_ms,total_close_ms,detect_latency_ms,max_cleanup_offset_ms,cleanup_cancel,timeout,notes
+S0,B,21,21.0.13.1,1,20261220,3,3,3,3,0,0.589,5.690,6.279,0.281,0.589,false,false,
+S0,B,21,21.0.13.1,2,20261221,3,3,3,3,0,0.566,5.656,6.222,0.308,0.566,false,false,

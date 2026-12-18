@@ -1,0 +1,18 @@
+\begin{table}[t]
+\caption{Cancellation completeness per cell: repetitions (of 100) in which all siblings terminated within the 2000~ms window (\textit{term\_in\_window}), with repetitions in which all siblings also entered cleanup through interruption (\textit{cancel\_effective}) in parentheses. Source: \texttt{data/summary.json} fields \texttt{complete\_reps\_term\_in\_window} and \texttt{complete\_reps\_cancel\_effective}.}
+\label{tab:completeness}
+\centering
+\small
+\resizebox{\textwidth}{!}{\begin{tabular}{lcccccc}
+\toprule
+Scenario & A (JDK 21) & A (JDK 25) & B (JDK 21) & B (JDK 25) & C (JDK 21) & C (JDK 25) \\
+\midrule
+S0 & 100 (100) & 100 (100) & 100 (100) & 100 (100) & 0 (0) & 0 (0) \\
+S1 & 100 (100) & 100 (100) & 100 (100) & 100 (100) & 0 (0) & 0 (0) \\
+S2 & 100 (0) & 100 (0) & 100 (0) & 98 (0) & 100 (0) & 100 (0) \\
+S3 & 100 (100) & 100 (100) & 100 (100) & 100 (100) & 0 (0) & 0 (0) \\
+S4 & 100 (100) & 100 (100) & 100 (100) & 100 (100) & 0 (0) & 0 (0) \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
